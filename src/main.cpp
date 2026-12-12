@@ -5,40 +5,45 @@
 constexpr int PORT_A_SDA = 53;
 constexpr int PORT_A_SCL = 54;
 
-// Known M5Stack Unit I2C Addresses
-constexpr uint8_t ADDR_SCROLL  = 0x40; // Unit Scroll (STM32F030)
-constexpr uint8_t ADDR_ENV_TH  = 0x44; // SHT30 (ENV-III) or SHT40 (ENV-IV)
-constexpr uint8_t ADDR_QMP6988 = 0x70; // ENV-III Barometer
-constexpr uint8_t ADDR_BMP280  = 0x76; // ENV-IV Barometer
+// I2C Addresses
+constexpr uint8_t ADDR_PAHUB   = 0x70; // PCA9548A / TCA9548A Multiplexer
+constexpr uint8_t ADDR_SCROLL  = 0x40; // Unit Scroll
+constexpr uint8_t ADDR_ENV_TH  = 0x44; // SHT30 (ENV-III) / SHT40 (ENV-IV)
 
-bool hasScroll = false;
-bool hasEnvTH  = false;
-uint8_t baroAddr = 0;
+bool hasPaHub  = false;
+int8_t chScroll = -1;
+int8_t chEnvTH  = -1;
 
 int32_t scrollPos = 0;
-bool scrollBtn = false;
-float tempC = 0.0f;
-float humRH = 0.0f;
-float pressHpa = 0.0f;
+bool scrollBtn    = false;
+float tempC       = 0.0f;
+float humRH       = 0.0f;
 
-// --- Helper: Read Unit Scroll (0x40) ---
+// Select active channel (0-5) on PaHUB (0x70)
+void selectPaHubChannel(int8_t ch) {
+  if (!hasPaHub || ch < 0 || ch > 7) return;
+  Wire.beginTransmission(ADDR_PAHUB);
+  Wire.write(1 << ch);
+  Wire.endTransmission();
+}
+
 void readUnitScroll() {
+  selectPaHubChannel(chScroll);
   Wire.beginTransmission(ADDR_SCROLL);
-  Wire.write(0x10); // Relative/cumulative encoder value register
+  Wire.write(0x10);
   if (Wire.endTransmission(false) == 0 && Wire.requestFrom(ADDR_SCROLL, (uint8_t)2) == 2) {
     int16_t delta = (int16_t)((Wire.read() << 8) | Wire.read());
     scrollPos += delta;
   }
   Wire.beginTransmission(ADDR_SCROLL);
-  Wire.write(0x20); // Button status register (0 = pressed, 1 = released)
+  Wire.write(0x20);
   if (Wire.endTransmission(false) == 0 && Wire.requestFrom(ADDR_SCROLL, (uint8_t)1) == 1) {
     scrollBtn = (Wire.read() == 0);
   }
 }
 
-// --- Helper: Read SHT30 / SHT40 (0x44) ---
 void readEnvTempHum() {
-  // Single-shot high-repeatability measurement command (works on SHT3x/4x)
+  selectPaHubChannel(chEnvTH);
   Wire.beginTransmission(ADDR_ENV_TH);
   Wire.write(0x2C);
   Wire.write(0x06);
@@ -56,33 +61,50 @@ void readEnvTempHum() {
   }
 }
 
-// --- Scan Port A Bus & Print Found Addresses ---
-void scanPortABus() {
-  M5.Display.setCursor(20, 80);
+void scanPaHubChannels() {
+  M5.Display.fillRect(20, 75, 1200, 120, TFT_BLACK);
+  M5.Display.setTextSize(2);
   M5.Display.setTextColor(TFT_CYAN, TFT_BLACK);
-  M5.Display.print("Port A I2C Devices: ");
 
-  hasScroll = false;
-  hasEnvTH  = false;
-  baroAddr  = 0;
+  chScroll = -1;
+  chEnvTH  = -1;
 
-  for (uint8_t addr = 1; addr < 127; addr++) {
-    Wire.beginTransmission(addr);
-    if (Wire.endTransmission() == 0) {
-      M5.Display.printf("0x%02X ", addr);
-      if (addr == ADDR_SCROLL)  hasScroll = true;
-      if (addr == ADDR_ENV_TH)  hasEnvTH  = true;
-      if (addr == ADDR_QMP6988 || addr == ADDR_BMP280) baroAddr = addr;
-    }
+  Wire.beginTransmission(ADDR_PAHUB);
+  hasPaHub = (Wire.endTransmission() == 0);
+
+  if (!hasPaHub) {
+    M5.Display.setCursor(20, 80);
+    M5.Display.println("PaHUB (0x70) not found on Port A");
+    return;
   }
-  M5.Display.println();
+
+  M5.Display.setCursor(20, 75);
+  M5.Display.println("PaHUB (0x70) Active - Scanning Channels:");
+
+  for (uint8_t ch = 0; ch < 6; ch++) {
+    selectPaHubChannel(ch);
+    M5.Display.setCursor(20, 105 + (ch * 22));
+    M5.Display.printf("CH %d: ", ch);
+
+    bool foundAny = false;
+    for (uint8_t addr = 1; addr < 127; addr++) {
+      if (addr == ADDR_PAHUB) continue; // Skip PaHUB itself
+      Wire.beginTransmission(addr);
+      if (Wire.endTransmission() == 0) {
+        M5.Display.printf("0x%02X ", addr);
+        foundAny = true;
+        if (addr == ADDR_SCROLL) chScroll = ch;
+        if (addr == ADDR_ENV_TH) chEnvTH  = ch;
+      }
+    }
+    if (!foundAny) M5.Display.print("--");
+  }
 }
 
 void setup() {
   auto cfg = M5.config();
   M5.begin(cfg);
 
-  // Enable external 5V rail on Port A
   M5.Power.setExtOutput(true);
   delay(100);
 
@@ -93,40 +115,37 @@ void setup() {
   M5.Display.setTextSize(3);
   M5.Display.setTextColor(TFT_WHITE, TFT_BLACK);
   M5.Display.setCursor(20, 20);
-  M5.Display.println("M5Stack Tab5 - Port A Sensor Hub");
+  M5.Display.println("M5Stack Tab5 - PaHUB Sensor Hub");
 
-  scanPortABus();
+  scanPaHubChannels();
 }
 
 void loop() {
   M5.update();
 
-  if (hasScroll) readUnitScroll();
-  if (hasEnvTH)  readEnvTempHum();
+  if (chEnvTH >= 0)  readEnvTempHum();
+  if (chScroll >= 0) readUnitScroll();
 
-  // Draw Live Telemetry Cards
   M5.Display.setTextSize(3);
   M5.Display.setTextColor(TFT_GREEN, TFT_BLACK);
-  M5.Display.setCursor(20, 160);
-  if (hasEnvTH) {
-    M5.Display.printf("Temp: %.1f C   Hum: %.1f %%   \n", tempC, humRH);
+  M5.Display.setCursor(20, 260);
+  if (chEnvTH >= 0) {
+    M5.Display.printf("CH%d ENV -> Temp: %.1f C  Hum: %.1f %%   \n", chEnvTH, tempC, humRH);
   } else {
-    M5.Display.println("ENV Unit: Not detected at 0x44      ");
+    M5.Display.println("ENV Unit (0x44): Not found on CH0-5   ");
   }
 
   M5.Display.setTextColor(TFT_YELLOW, TFT_BLACK);
-  M5.Display.setCursor(20, 230);
-  if (hasScroll) {
-    M5.Display.printf("Scroll Pos: %ld   Btn: %s   \n",
-                      (long)scrollPos, scrollBtn ? "PRESSED " : "RELEASED");
+  M5.Display.setCursor(20, 315);
+  if (chScroll >= 0) {
+    M5.Display.printf("CH%d Scroll -> Pos: %ld  Btn: %s   \n",
+                      chScroll, (long)scrollPos, scrollBtn ? "PRESSED " : "RELEASED");
   } else {
-    M5.Display.println("Unit Scroll: Not detected at 0x40   ");
+    M5.Display.println("Unit Scroll (0x40): Not found on CH0-5");
   }
 
-  // Tap screen to rescan I2C bus
   if (M5.Touch.getCount() > 0) {
-    M5.Display.fillRect(20, 80, 1200, 40, TFT_BLACK);
-    scanPortABus();
+    scanPaHubChannels();
     delay(250);
   }
 
